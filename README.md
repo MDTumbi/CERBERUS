@@ -13,6 +13,56 @@ This workspace contains several example scripts:
 - `test_install.py` — checks that OpenCV, NumPy, and Ultralytics are installed correctly.
 - `yolov8n.pt` — YOLOv8 Nano model weights used by the project.
 
+## YOLO model and training set
+
+This project uses the pretrained Ultralytics **YOLOv8 Nano** model (`yolov8n.pt`) for
+object detection. The included weights are trained on the **COCO 2017 dataset**,
+which contains 80 common object classes. CERBERUS currently runs inference only;
+the COCO images, labels, and a custom training script are not included in this
+repository.
+
+To train a custom YOLO model, organize the dataset in this format:
+
+```text
+dataset/
+	images/
+		train/
+		val/
+	labels/
+		train/
+		val/
+	data.yaml
+```
+
+Each image must have a matching YOLO label file containing one object per line:
+
+```text
+class_id x_center y_center width height
+```
+
+The coordinates must be normalized to values from `0` to `1`. A minimal
+`data.yaml` example is:
+
+```yaml
+path: ./dataset
+train: images/train
+val: images/val
+names:
+	0: person
+	1: bicycle
+	2: car
+```
+
+Start custom training with:
+
+```powershell
+yolo detect train data=dataset/data.yaml model=yolov8n.pt epochs=50 imgsz=640
+```
+
+After training, replace `yolov8n.pt` with the generated
+`runs/detect/train/weights/best.pt` file, or update the model path in the Python
+scripts.
+
 ## Requirements
 
 - Python 3.9 or newer
