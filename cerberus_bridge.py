@@ -1,3 +1,4 @@
+import csv
 import sys
 import time
 import cv2
@@ -45,21 +46,53 @@ prev_v_right = 0.0
 last_throttle_time = 0
 last_steer_time = 0
 
-print('C.E.R.B.E.R.U.S. Active. W/S: Gas/Reverse, A/D: Steering Wheel, X/Space: Brake, Q: Quit')
+# 5. INITIALIZE TELEMETRY LOGGER (Flight Recorder)
+telemetry_filename = 'telemetry_log.csv'
+telemetry_file = open(telemetry_filename, mode='w', newline='')
+telemetry_writer = csv.writer(telemetry_file)
+telemetry_writer.writerow([
+    'timestamp_sec',
+    'speed_mps',
+    'min_dist_m',
+    'dist_left_m',
+    'dist_right_m',
+    'ttc_sec',
+    'throttle',
+    'driver_steer',
+    'effective_steer',
+    'status',
+    'evasion_active',
+    'brake_active',
+])
+start_time = time.time()
 
-# 5. MAIN REAL-TIME CONTROL LOOP
+print('C.E.R.B.E.R.U.S. Bridge Active.')
+print('Controls: W/S (Gas/Reverse), A/D (Steering Wheel), X/Space (Brake), Q (Quit)')
+print(f'Telemetry recording active: {telemetry_filename}')
+
+# 6. MAIN REAL-TIME CONTROL LOOP
 while True:
   current_time = time.time()
+  elapsed_sec = current_time - start_time
 
-  # A. READ VELOCITY & FRONT CONE SENSORS (Indices 2, 3, 4, 5 for speed)
+  # A. READ VELOCITY & SECTOR SENSORS (Left: 1,2,3; Right: 4,5,6)
   lin_vel, _ = sim.getObjectVelocity(robot)
   speed = float(np.linalg.norm(lin_vel))
 
-  min_dist = 999.0
-  for idx in [2, 3, 4, 5]:
+  dist_left = 999.0
+  dist_right = 999.0
+
+  for idx in [1, 2, 3]:
     res, dist, _, _, _ = sim.readProximitySensor(usensors[idx])
-    if res > 0 and dist < min_dist:
-      min_dist = dist
+    if res > 0 and dist < dist_left:
+      dist_left = dist
+
+  for idx in [4, 5, 6]:
+    res, dist, _, _, _ = sim.readProximitySensor(usensors[idx])
+    if res > 0 and dist < dist_right:
+      dist_right = dist
+
+  min_dist = min(dist_left, dist_right)
 
   if speed > 0.05 and min_dist < 2.0:
     ttc = min_dist / speed
@@ -72,16 +105,31 @@ while True:
   frame = cv2.flip(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), 0)
   frame = cv2.resize(frame, (640, 480))
 
-  # C. DETERMINE SAFETY STATUS
+  # C. DETERMINE SAFETY STATUS & AUTONOMOUS EVASION DECISION
+  evasion_active = False
+  evasion_steer_bias = 0.0
+  brake_active = False
+  evasion_label = ''
+
   if min_dist < emergency_threshold:
     status_text = 'EMERGENCY BRAKE ACTIVE!'
     status_color = (0, 0, 255)  # Bright Red
+    brake_active = True
   elif ttc < 2.0 or min_dist < warning_threshold:
-    status_text = 'COLLISION WARNING!'
+    status_text = 'COLLISION WARNING - EVADING!'
     status_color = (0, 165, 255)  # Orange
+    evasion_active = True
+
+    # Active Evasion: Steer toward the open clearance side
+    if dist_left < dist_right:
+      evasion_steer_bias = 0.45   # Obstacle on Left -> Steer Right
+      evasion_label = 'EVASION: STEER RIGHT >>'
+    else:
+      evasion_steer_bias = -0.45  # Obstacle on Right -> Steer Left
+      evasion_label = '<< EVASION: STEER LEFT'
   else:
     status_text = 'PATH CLEAR'
-    status_color = (0, 255, 0)  # Green
+    status_color = (0, 255, 0)    # Green
 
   # D. DRAW COCKPIT HUD
   cv2.putText(
@@ -95,10 +143,10 @@ while True:
   )
   cv2.putText(
       frame,
-      f'Obstacle Distance: {min_dist:.2f} m',
+      f'Obstacle Dist: {min_dist:.2f} m (L:{dist_left:.2f} R:{dist_right:.2f})',
       (20, 80),
       cv2.FONT_HERSHEY_SIMPLEX,
-      0.7,
+      0.65,
       (0, 255, 255),
       2,
   )
@@ -121,6 +169,29 @@ while True:
       2,
   )
 
+  if evasion_active:
+    cv2.putText(
+        frame,
+        evasion_label,
+        (20, 200),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        (255, 255, 0),
+        2,
+    )
+
+  # Telemetry Recording Dot
+  cv2.circle(frame, (615, 25), 8, (0, 0, 255), -1)
+  cv2.putText(
+      frame,
+      'REC',
+      (570, 30),
+      cv2.FONT_HERSHEY_SIMPLEX,
+      0.5,
+      (0, 0, 255),
+      2,
+  )
+
   # E. RENDER WINDOW
   cv2.imshow('C.E.R.B.E.R.U.S. Cockpit', frame)
 
@@ -138,13 +209,11 @@ while True:
   elif key == ord('a'):  # Steering Wheel Left (DOES NOT move car by itself!)
     steer = -0.5
     last_steer_time = current_time
-    # If already moving with W or S, keep momentum alive through the turn!
     if throttle != 0.0:
       last_throttle_time = current_time
   elif key == ord('d'):  # Steering Wheel Right (DOES NOT move car by itself!)
     steer = 0.5
     last_steer_time = current_time
-    # If already moving with W or S, keep momentum alive through the turn!
     if throttle != 0.0:
       last_throttle_time = current_time
   elif key == ord('x') or key == 32:  # Brake / Stop & Center
@@ -154,44 +223,64 @@ while True:
     last_steer_time = 0
 
   # G. AUTO-RELEASE TIMEOUTS
-  # If W or S is released, car stops
   if current_time - last_throttle_time > 0.4:
     throttle = 0.0
 
-  # If A or D is released, wheel self-centers
   if current_time - last_steer_time > 0.4:
     steer = 0.0
 
-  # H. REAL-CAR DIFFERENTIAL KINEMATICS
-  # If throttle == 0 (no W or S), CAR DOES NOT MOVE!
+  # H. REAL-CAR DIFFERENTIAL KINEMATICS + EVASION BLEND
+  effective_steer = steer
+  if evasion_active and throttle > 0:
+    effective_steer += evasion_steer_bias
+    effective_steer = float(np.clip(effective_steer, -0.85, 0.85))
+
   if throttle == 0.0:
     v_left = 0.0
     v_right = 0.0
-  elif steer < 0:  # Steering Left while moving (W+A or S+A)
-    v_left = throttle * (1.0 + steer)   # Inner wheel slows down
-    v_right = throttle                  # Outer wheel drives
-  elif steer > 0:  # Steering Right while moving (W+D or S+D)
-    v_left = throttle                   # Outer wheel drives
-    v_right = throttle * (1.0 - steer)  # Inner wheel slows down
-  else:  # Driving Straight (W or S alone)
+  elif effective_steer < 0:  # Steering Left while moving
+    v_left = throttle * (1.0 + effective_steer)
+    v_right = throttle
+  elif effective_steer > 0:  # Steering Right while moving
+    v_left = throttle
+    v_right = throttle * (1.0 - effective_steer)
+  else:  # Driving Straight
     v_left = throttle
     v_right = throttle
 
   # I. 🛑 ACTIVE COLLISION AVOIDANCE OVERRIDE
   if min_dist < emergency_threshold:
-    # Only block forward motion! Reverse (S / S+A / S+D) is always allowed!
     if v_left > 0 or v_right > 0:
       v_left = 0.0
       v_right = 0.0
+      brake_active = True
 
-  # J. SEND TO MOTORS (Only over network when speed changes)
+  # J. SEND TO MOTORS (Only when target velocity changes)
   if v_left != prev_v_left or v_right != prev_v_right:
     sim.setJointTargetVelocity(motor_left, v_left)
     sim.setJointTargetVelocity(motor_right, v_right)
     prev_v_left = v_left
     prev_v_right = v_right
 
-# 6. SHUTDOWN CLEANUP
+  # K. RECORD TELEMETRY ROW
+  telemetry_writer.writerow([
+      f'{elapsed_sec:.3f}',
+      f'{speed:.3f}',
+      f'{min_dist:.3f}',
+      f'{dist_left:.3f}',
+      f'{dist_right:.3f}',
+      f'{ttc:.2f}',
+      f'{throttle:.2f}',
+      f'{steer:.2f}',
+      f'{effective_steer:.2f}',
+      status_text,
+      evasion_active,
+      brake_active,
+  ])
+
+# 7. SHUTDOWN CLEANUP
 sim.setJointTargetVelocity(motor_left, 0.0)
 sim.setJointTargetVelocity(motor_right, 0.0)
+telemetry_file.close()
 cv2.destroyAllWindows()
+print(f'Telemetry successfully saved to {telemetry_filename}')

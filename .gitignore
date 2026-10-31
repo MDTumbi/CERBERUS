@@ -19,3 +19,11 @@ env/
 # CoppeliaSim auto-backups
 *.bak
 *.tmp
+
+# Jupyter Checkpoints
+.ipynb_checkpoints/
+
+# Generated telemetry and plots
+telemetry_log.csv
+benchmark_analysis.png
+
