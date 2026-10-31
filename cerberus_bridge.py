@@ -1,9 +1,17 @@
 import csv
+import os
 import sys
 import time
 import cv2
 import numpy as np
 from coppeliasim_zmqremoteapi_client import RemoteAPIClient
+
+try:
+  from ultralytics import YOLO
+  YOLO_AVAILABLE = True
+except ImportError:
+  YOLO_AVAILABLE = False
+  print('Warning: ultralytics is not installed. Running without AI vision.')
 
 # 1. INITIALIZE ZERO-MQ CLIENT
 client = RemoteAPIClient()
@@ -20,6 +28,28 @@ usensors = []
 for i in range(16):
   usensor = sim.getObject(f'/PioneerP3DX/visible/ultrasonicSensor[{i}]')
   usensors.append(usensor)
+
+# 2B. LOAD ARYANSH'S YOLOV8 MODEL & HAZARD DEFINITIONS
+yolo_model = None
+if YOLO_AVAILABLE and os.path.exists('yolov8n.pt'):
+  try:
+    yolo_model = YOLO('yolov8n.pt')
+    print("Aryansh's YOLOv8 AI Vision successfully loaded into Cockpit!")
+  except Exception as e:
+    print(f'Failed to load YOLO model: {e}')
+
+hazards = [
+    'person',
+    'car',
+    'truck',
+    'bus',
+    'motorcycle',
+    'bicycle',
+    'traffic light',
+    'stop sign',
+    'cell phone',
+]
+minimum_confidence = 0.45
 
 # 3. AUTO-START SIMULATION IF STOPPED
 if sim.getSimulationState() == 0:
@@ -105,6 +135,58 @@ while True:
   frame = cv2.flip(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), 0)
   frame = cv2.resize(frame, (640, 480))
 
+  # B2. ARYANSH'S YOLO AI OBJECT DETECTION & SPATIAL POSITIONING
+  visual_hazard_detected = False
+  visual_hazard_pos = None
+
+  if yolo_model is not None:
+    results = yolo_model(frame, conf=minimum_confidence, verbose=False)
+    result = results[0]
+    image_width = frame.shape[1]
+
+    if result.boxes is not None:
+      for box in result.boxes:
+        class_id = int(box.cls[0])
+        object_name = yolo_model.names[class_id]
+        confidence = float(box.conf[0])
+
+        # Only process road hazards identified by Aryansh
+        if object_name not in hazards:
+          continue
+
+        x1, y1, x2, y2 = box.xyxy[0].tolist()
+        center_x = int((x1 + x2) / 2)
+        center_y = int((y1 + y2) / 2)
+
+        # Spatial road position (Aryansh's 3-sector lane logic)
+        if center_x < image_width / 3:
+          pos_label = 'LEFT'
+          box_color = (0, 255, 0)      # Green (Safe advisory)
+        elif center_x < 2 * image_width / 3:
+          pos_label = 'CENTER'
+          box_color = (0, 165, 255)    # Orange (Collision course)
+          visual_hazard_detected = True
+          visual_hazard_pos = 'CENTER'
+        else:
+          pos_label = 'RIGHT'
+          box_color = (0, 0, 255)      # Red (Danger / Evasion side)
+
+        # Draw Aryansh's Bounding Box & Centroid Circle
+        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), box_color, 2)
+        cv2.circle(frame, (center_x, center_y), 5, (0, 0, 255), -1)
+
+        # Labeled tag above bounding box
+        label_text = f'{object_name.upper()} {confidence:.2f} [{pos_label}]'
+        cv2.putText(
+            frame,
+            label_text,
+            (int(x1), max(25, int(y1) - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            box_color,
+            2,
+        )
+
   # C. DETERMINE SAFETY STATUS & AUTONOMOUS EVASION DECISION
   evasion_active = False
   evasion_steer_bias = 0.0
@@ -115,13 +197,13 @@ while True:
     status_text = 'EMERGENCY BRAKE ACTIVE!'
     status_color = (0, 0, 255)  # Bright Red
     brake_active = True
-  elif ttc < 2.0 or min_dist < warning_threshold:
+  elif ttc < 2.0 or min_dist < warning_threshold or visual_hazard_detected:
     status_text = 'COLLISION WARNING - EVADING!'
     status_color = (0, 165, 255)  # Orange
     evasion_active = True
 
-    # Active Evasion: Steer toward the open clearance side
-    if dist_left < dist_right:
+    # Active Evasion: Steer toward open clearance side (Sensor Fusion: Ultrasonic + AI)
+    if dist_left < dist_right or visual_hazard_pos == 'LEFT':
       evasion_steer_bias = 0.45   # Obstacle on Left -> Steer Right
       evasion_label = 'EVASION: STEER RIGHT >>'
     else:
